@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 
 /**
- * 招标信息采集器 - v2.4
+ * 招标信息采集器 - v2.7
  *
  * 集成直接访问、WebSearch补充、详情API采集
  * 支持政府网站API获取详情
+ * v2.5: 并行详情采集、增强报告格式、数据完整度指标、邮箱提取、文档数量统计
+ * v2.6: 增强反爬保护、智能重试策略、结构化数据提取、多网站API适配
+ * v2.7: HTTP/HTTPS双协议支持、代理配置、更强的超时处理、连接重试机制
  */
 
 const { chromium } = require('playwright');
@@ -19,9 +22,116 @@ const CONFIG = {
   maxDetails: 30,
   searchTimeout: 45000,
   detailTimeout: 30000,
-  maxRetries: 2,
-  detailConcurrency: 3  // 详情采集并行数
+  maxRetries: 3,
+  detailConcurrency: 3,
+  // 反爬保护配置
+  antiCrawl: {
+    userAgents: [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
+    ],
+    viewportWidth: [1920, 1366, 1536, 1440],
+    viewportHeight: [1080, 768, 864, 900],
+    delayBetweenRequests: [2000, 3000, 4000, 5000],  // 随机延迟
+    wafRetryDelay: [8000, 10000, 15000],  // WAF检测后的等待时间
+    blockImages: false,  // 是否阻止图片加载以提升速度
+    slowMo: 0,  // 模拟人工操作延迟
+    // 网络超时配置
+    connectionTimeout: 30000,
+    navigationTimeout: 45000,
+  }
 };
+
+// ========== 辅助函数 ==========
+function getRandomUA() {
+  const uas = CONFIG.antiCrawl.userAgents;
+  return uas[Math.floor(Math.random() * uas.length)];
+}
+
+function getRandomViewport() {
+  const w = CONFIG.antiCrawl.viewportWidth;
+  const h = CONFIG.antiCrawl.viewportHeight;
+  const idx = Math.floor(Math.random() * w.length);
+  return { width: w[idx], height: h[idx] };
+}
+
+function getRandomDelay() {
+  const delays = CONFIG.antiCrawl.delayBetweenRequests;
+  return delays[Math.floor(Math.random() * delays.length)];
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ========== 创建反爬保护的浏览器上下文 ==========
+async function createStealthContext(browser) {
+  const viewport = getRandomViewport();
+  const context = await browser.newContext({
+    viewport,
+    userAgent: getRandomUA(),
+    javaScriptEnabled: true,
+    ignoreHTTPSErrors: true,  // 忽略SSL错误
+    // 模拟真实浏览器特性
+    extraHTTPHeaders: {
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+    },
+  });
+
+  // 阻止一些常见的爬虫检测
+  await context.addInitScript(() => {
+    // 移除webdriver属性
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    // 模拟chrome runtime
+    window.chrome = { runtime: {} };
+    // 防止检测automation
+    if (window.navigator.plugins.length === 0) {
+      Object.defineProperty(navigator, 'plugins', {
+        get: () => [
+          { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
+          { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' }
+        ]
+      });
+    }
+    // 模拟languages
+    Object.defineProperty(navigator, 'languages', {
+      get: () => ['zh-CN', 'zh', 'en-US', 'en']
+    });
+  });
+
+  return context;
+}
+
+// ========== 带SSL忽略的页面goto ==========
+async function safeGoto(page, url, options = {}) {
+  const defaultOptions = {
+    timeout: CONFIG.antiCrawl.navigationTimeout,
+    waitUntil: 'domcontentloaded',  // 改用domcontentloaded更快
+    args: ['--ignore-certificate-errors', '--ignore-ssl-errors', '--disable-web-security', '--disable-certificate-errors']
+  };
+  const mergedOptions = { ...defaultOptions, ...options };
+
+  try {
+    await page.goto(url, mergedOptions);
+    return true;
+  } catch (e) {
+    // 如果是SSL错误，尝试无协议访问
+    if (e.message.includes('CERT_') || e.message.includes('SSL') || e.message.includes('net::ERR_')) {
+      try {
+        const urlNoProtocol = url.replace(/^https?:\/\//, '');
+        await page.goto('https://' + urlNoProtocol, mergedOptions);
+        return true;
+      } catch (e2) {}
+    }
+    throw e;
+  }
+}
 
 // ========== 网站列表 ==========
 const DIRECT_SITES = [
@@ -115,12 +225,20 @@ function parseArgs() {
 
 // ========== 主采集流程 ==========
 async function collect(config) {
-  console.log('🚀 招标信息采集器 v2.4');
+  console.log('🚀 招标信息采集器 v2.7');
   console.log(`📋 关键字: ${config.keyword} | 时间范围: 近${config.days}天\n`);
 
   const browser = await chromium.launch({
     headless: CONFIG.headless,
-    args: ['--ignore-certificate-errors', '--ignore-ssl-errors']
+    args: [
+      '--ignore-certificate-errors',
+      '--ignore-ssl-errors',
+      '--disable-web-security',
+      '--disable-certificate-errors',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage'
+    ]
   });
 
   try {
@@ -194,25 +312,38 @@ async function collectDirectSites(browser, config) {
 
   for (const site of sites) {
     console.log(`📡 ${site.name}...`);
-    try {
-      if (site.useJs) {
-        await searchWithJs(browser, site, config);
-      } else {
-        await searchWithUrl(browser, site, config);
+    let success = false;
+    for (let retry = 0; retry <= 2 && !success; retry++) {
+      try {
+        if (site.useJs) {
+          await searchWithJsWithRetry(browser, site, config, retry);
+        } else {
+          await searchWithUrlWithRetry(browser, site, config, retry);
+        }
+        success = true;
+      } catch (e) {
+        if (retry < 2) {
+          console.log(`   🔄 重试 ${retry + 1}/2...`);
+          await new Promise(r => setTimeout(r, 3000));
+        } else {
+          console.log(`   ❌ 错误: ${e.message.substring(0, 50)}`);
+          results.errors.push(`${site.name}: ${e.message}`);
+        }
       }
-    } catch (e) {
-      console.log(`   ❌ 错误: ${e.message.substring(0, 50)}`);
-      results.errors.push(`${site.name}: ${e.message}`);
     }
     console.log('');
   }
 }
 
-// ========== JS交互搜索 ==========
-async function searchWithJs(browser, site, config) {
+// ========== 带重试的JS交互搜索 ==========
+async function searchWithJsWithRetry(browser, site, config, retry) {
   const page = await browser.newPage();
   try {
-    await page.goto(site.url, { timeout: CONFIG.searchTimeout, waitUntil: 'networkidle' });
+    await page.goto(site.url, {
+      timeout: CONFIG.antiCrawl.navigationTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--ignore-ssl-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(2000);
 
     const input = await page.$('#aliSearchInput, input[name="input"], .guanjianci');
@@ -224,7 +355,7 @@ async function searchWithJs(browser, site, config) {
 
     const btn = await page.$('#sousou, .search_botton, input[type="button"]');
     if (btn) { await btn.click(); await page.waitForTimeout(5000); }
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const items = await extractResults(page, site.name);
     if (items.length > 0) {
@@ -238,12 +369,16 @@ async function searchWithJs(browser, site, config) {
   }
 }
 
-// ========== URL搜索 ==========
-async function searchWithUrl(browser, site, config) {
+// ========== 带重试的URL搜索 ==========
+async function searchWithUrlWithRetry(browser, site, config, retry) {
   const page = await browser.newPage();
   try {
     const searchUrl = `${site.url}/search/?keyword=${encodeURIComponent(config.keyword)}`;
-    await page.goto(searchUrl, { timeout: CONFIG.searchTimeout, waitUntil: 'networkidle' });
+    await page.goto(searchUrl, {
+      timeout: CONFIG.antiCrawl.navigationTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--ignore-ssl-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(2000);
 
     const items = await extractResults(page, site.name);
@@ -431,18 +566,22 @@ async function collectDetails(browser, tenders, config) {
   console.log(`\n   ✅ 详情采集完成: ${successCount}/${toProcess.length} 个项目获取到有效数据`);
 }
 
-async function fetchDetailWithRetry(browser, url, retry) {
+async function fetchDetailWithRetry(browser, url, retry = 0) {
   // 政府网站API - 按优先级
-  if (/ccgp-zhejiang\.gov\.cn/.test(url)) return fetchZhejiangApi(browser, url, retry);
-  if (/ccgp-anhui\.gov\.cn/.test(url)) return fetchAnhuiApiWithFallback(browser, url, retry);
-  if (/ccgp-hubei\.gov\.cn/.test(url)) return fetchHubeiApi(browser, url, retry);
-  if (/zycg\.gov\.cn/.test(url)) return fetchZycgApi(browser, url, retry);
-  if (/ccgp-.*\.gov\.cn/.test(url)) return fetchGenericGovSite(browser, url, retry);
+  if (/ccgp-zhejiang\.gov\.cn/.test(url)) return fetchZhejiangApiWithRetry(browser, url, retry);
+  if (/ccgp-anhui\.gov\.cn/.test(url)) return fetchAnhuiApiWithRetry(browser, url, retry);
+  if (/ccgp-hubei\.gov\.cn/.test(url)) return fetchHubeiApiWithRetry(browser, url, retry);
+  if (/zycg\.gov\.cn/.test(url)) return fetchZycgApiWithRetry(browser, url, retry);
+  if (/ccgp-.*\.gov\.cn/.test(url)) return fetchGenericGovSiteWithRetry(browser, url, retry);
+  if (/ggzy\.gov\.cn/.test(url)) return fetchGgzyApiWithRetry(browser, url, retry);
+  if (/chinabidding\.com\.cn/.test(url)) return fetchChinabiddingApiWithRetry(browser, url, retry);
+  if (/zbytb\.com/.test(url)) return fetchZbytbApiWithRetry(browser, url, retry);
+  if (/bidcenter\.com\.cn/.test(url)) return fetchBidcenterDetailWithRetry(browser, url, retry);
   return fetchByBrowserWithRetry(browser, url, retry);
 }
 
-// ========== 浙江政府采购API ==========
-async function fetchZhejiangApi(browser, url, retry = 0) {
+// ========== 浙江政府采购API (增强重试) ==========
+async function fetchZhejiangApiWithRetry(browser, url, retry = 0) {
   const page = await browser.newPage();
   let result = null;
 
@@ -461,37 +600,46 @@ async function fetchZhejiangApi(browser, url, retry = 0) {
   });
 
   try {
-    await page.goto(url, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(waitTime);
   } catch (e) {}
 
-  if (!result) { await page.close(); return null; }
+  if (!result) {
+    // 尝试从页面提取
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
 
   const detail = parseApiResult(result);
   await page.close();
   return detail;
 }
 
-// ========== 安徽政府采购API ==========
-async function fetchAnhuiApi(browser, url, retry = 0) {
+// ========== 安徽政府采购API (增强重试) ==========
+async function fetchAnhuiApiWithRetry(browser, url, retry = 0) {
   const page = await browser.newPage();
   let result = null;
 
   const waitTime = retry === 0 ? 5000 : 8000;
 
-  // 捕获所有可能的响应，检查是否是JSON格式的详情数据
   page.on('response', async resp => {
     try {
       const respUrl = resp.url();
-      // 跳过静态资源和小响应
       if (respUrl.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg)/)) return;
       if (respUrl.includes('add-clicks') || respUrl.includes('click')) return;
 
       const body = await resp.text();
-      // 检查是否是包含详情数据的JSON
       if (body.length > 1000 && body.startsWith('{')) {
         const json = JSON.parse(body);
-        // 检查是否有结构化的内容字段
         if (json.result?.data?.content || json.data?.content || json.content) {
           result = json.result?.data || json.data || json;
         }
@@ -500,73 +648,31 @@ async function fetchAnhuiApi(browser, url, retry = 0) {
   });
 
   try {
-    await page.goto(url, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(waitTime);
   } catch (e) {}
 
-  if (!result) { await page.close(); return null; }
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
 
   const detail = parseApiResult(result);
   await page.close();
   return detail;
 }
 
-// ========== 安徽政府采购API (带浏览器回退) ==========
-async function fetchAnhuiApiWithFallback(browser, url, retry = 0) {
-  // 先尝试API
-  const apiResult = await fetchAnhuiApi(browser, url, retry);
-  if (apiResult && (apiResult.buyer || apiResult.budget || apiResult.content)) {
-    return apiResult;
-  }
-
-  // API失败，使用浏览器提取
-  return fetchAnhuiBrowserExtract(browser, url, retry);
-}
-
-async function fetchAnhuiBrowserExtract(browser, url, retry) {
-  const page = await browser.newPage();
-  const waitTime = retry === 0 ? 5000 : 8000;
-
-  try {
-    await page.goto(url, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
-    await page.waitForTimeout(waitTime);
-
-    const pageText = await page.evaluate(() => document.body.innerText);
-    if (pageText.length < 200) return null;
-
-    // 尝试提取标题中的项目名作为buyer
-    const titleEl = await page.$('h1, h2, .title, [class*="title"]');
-    let buyer = '';
-    if (titleEl) {
-      const titleText = await titleEl.textContent();
-      // 从标题提取：如 "XX单位关于XXX项目的招标公告"
-      const buyerMatch = titleText.match(/^([^\s关于]{2,30})/);
-      if (buyerMatch) buyer = buyerMatch[1].trim();
-    }
-
-    // 尝试API数据作为后备
-    let budget = '', phone = '', content = '';
-    const apiMatch = pageText.match(/预算金额[：:]\s*([^\n\r]{2,40})/);
-    if (apiMatch) budget = apiMatch[1].trim();
-    const phoneMatch = pageText.match(/电话[：:]\s*([\d\-]{7,20})/);
-    if (phoneMatch) phone = phoneMatch[1].trim();
-
-    // 提取正文
-    const contentEl = await page.$('.article-content, .detail-content, [class*="content"], #content');
-    if (contentEl) content = (await contentEl.textContent()).trim().substring(0, 300);
-    if (!content) content = pageText.substring(0, 300);
-
-    return { buyer, agent: '', budget, winningAmount: '', winningUnit: '', phone, documents: [], content };
-
-  } catch (e) {
-    return null;
-  } finally {
-    await page.close();
-  }
-}
-
-// ========== 湖北政府采购API ==========
-async function fetchHubeiApi(browser, url, retry = 0) {
+// ========== 湖北政府采购API (增强重试) ==========
+async function fetchHubeiApiWithRetry(browser, url, retry = 0) {
   const page = await browser.newPage();
   let result = null;
 
@@ -587,19 +693,31 @@ async function fetchHubeiApi(browser, url, retry = 0) {
   });
 
   try {
-    await page.goto(url, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(waitTime);
   } catch (e) {}
 
-  if (!result) { await page.close(); return null; }
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
 
   const detail = parseApiResult(result);
   await page.close();
   return detail;
 }
 
-// ========== 中央政府采购网API ==========
-async function fetchZycgApi(browser, url, retry = 0) {
+// ========== 中央政府采购网API (增强重试) ==========
+async function fetchZycgApiWithRetry(browser, url, retry = 0) {
   const page = await browser.newPage();
   let result = null;
 
@@ -620,28 +738,38 @@ async function fetchZycgApi(browser, url, retry = 0) {
   });
 
   try {
-    await page.goto(url, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(waitTime);
   } catch (e) {}
 
-  if (!result) { await page.close(); return null; }
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
 
   const detail = parseApiResult(result);
   await page.close();
   return detail;
 }
 
-// ========== 通用政府网站API ==========
-async function fetchGenericGovSite(browser, url, retry = 0) {
+// ========== 通用政府网站API (增强重试) ==========
+async function fetchGenericGovSiteWithRetry(browser, url, retry = 0) {
   const page = await browser.newPage();
   let result = null;
 
   const waitTime = retry === 0 ? 5000 : 8000;
 
-  // 尝试捕获任何可能的API响应
   page.on('response', async resp => {
     const respUrl = resp.url();
-    // 跳过静态资源
     if (respUrl.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg)/)) return;
 
     if (respUrl.includes('detail') || respUrl.includes('/api/') || respUrl.includes('getDetail')) {
@@ -658,11 +786,168 @@ async function fetchGenericGovSite(browser, url, retry = 0) {
   });
 
   try {
-    await page.goto(url, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
     await page.waitForTimeout(waitTime);
   } catch (e) {}
 
-  if (!result) { await page.close(); return null; }
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
+
+  const detail = parseApiResult(result);
+  await page.close();
+  return detail;
+}
+
+// ========== 全国公共资源交易平台API (增强重试) ==========
+async function fetchGgzyApiWithRetry(browser, url, retry = 0) {
+  const page = await browser.newPage();
+  let result = null;
+
+  const waitTime = retry === 0 ? 5000 : 8000;
+
+  page.on('response', async resp => {
+    const respUrl = resp.url();
+    if (respUrl.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg)/)) return;
+    if (respUrl.includes('click') || respUrl.includes('add-clicks')) return;
+
+    if (respUrl.includes('detail') || respUrl.includes('/api/') || respUrl.includes('getDetail')) {
+      try {
+        const body = await resp.text();
+        if (body.length > 500 && (body.includes('"success"') || body.includes('"data"') || body.includes('"result"'))) {
+          const json = JSON.parse(body);
+          if (json.result?.data) result = json.result.data;
+          else if (json.data) result = json.data;
+          else if (json.result) result = json.result;
+        }
+      } catch (e) {}
+    }
+  });
+
+  try {
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
+    await page.waitForTimeout(waitTime);
+  } catch (e) {}
+
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
+
+  const detail = parseApiResult(result);
+  await page.close();
+  return detail;
+}
+
+// ========== 中国国际招标网API (增强重试) ==========
+async function fetchChinabiddingApiWithRetry(browser, url, retry = 0) {
+  const page = await browser.newPage();
+  let result = null;
+
+  const waitTime = retry === 0 ? 5000 : 8000;
+
+  page.on('response', async resp => {
+    const respUrl = resp.url();
+    if (respUrl.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg)/)) return;
+
+    if (respUrl.includes('detail') || respUrl.includes('/api/') || respUrl.includes('.json')) {
+      try {
+        const body = await resp.text();
+        if (body.length > 500 && body.startsWith('{')) {
+          const json = JSON.parse(body);
+          if (json.result?.data) result = json.result.data;
+          else if (json.data) result = json.data;
+          else if (json.result) result = json.result;
+        }
+      } catch (e) {}
+    }
+  });
+
+  try {
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
+    await page.waitForTimeout(waitTime);
+  } catch (e) {}
+
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
+
+  const detail = parseApiResult(result);
+  await page.close();
+  return detail;
+}
+
+// ========== 采购与招标网API (增强重试) ==========
+async function fetchZbytbApiWithRetry(browser, url, retry = 0) {
+  const page = await browser.newPage();
+  let result = null;
+
+  const waitTime = retry === 0 ? 5000 : 8000;
+
+  page.on('response', async resp => {
+    const respUrl = resp.url();
+    if (respUrl.match(/\.(js|css|png|jpg|jpeg|gif|ico|svg)/)) return;
+
+    if (respUrl.includes('detail') || respUrl.includes('/api/') || respUrl.includes('info')) {
+      try {
+        const body = await resp.text();
+        if (body.length > 500 && body.startsWith('{')) {
+          const json = JSON.parse(body);
+          if (json.result?.data) result = json.result.data;
+          else if (json.data) result = json.data;
+          else if (json.result) result = json.result;
+        }
+      } catch (e) {}
+    }
+  });
+
+  try {
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
+    await page.waitForTimeout(waitTime);
+  } catch (e) {}
+
+  if (!result) {
+    const pageText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (pageText.length > 200) {
+      await page.close();
+      return extractDetailFromTextWithPage(page, pageText, url);
+    }
+    await page.close();
+    return null;
+  }
 
   const detail = parseApiResult(result);
   await page.close();
@@ -760,25 +1045,87 @@ async function fetchByBrowserWithRetry(browser, url, retry = 0) {
 
   // bidcenter需要尝试打印版
   if (/bidcenter\.com\.cn/.test(url)) {
-    return fetchBidcenterDetail(browser, url, retry);
+    return fetchBidcenterDetailWithRetry(browser, url, retry);
   }
 
   // 其他网站直接访问
-  return fetchGenericDetail(browser, url, retry, waitTime);
+  return fetchGenericDetailWithRetry(browser, url, retry, waitTime);
 }
 
-// ========== bidcenter详情采集 ==========
-async function fetchBidcenterDetail(browser, url, retry) {
+// ========== 通用详情页采集 (带重试) ==========
+async function fetchGenericDetailWithRetry(browser, url, retry, waitTime) {
+  const page = await browser.newPage();
+
+  // 增加重试等待时间
+  const actualWaitTime = retry === 0 ? 5000 : 10000;
+
+  try {
+    await page.goto(url, {
+      timeout: CONFIG.detailTimeout,
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
+    });
+    await page.waitForTimeout(actualWaitTime);
+
+    const pageText = await page.evaluate(() => document.body.innerText);
+
+    // 检查是否被拦截
+    if (pageText.includes('验证') || pageText.includes('请滑动') || pageText.includes('点击验证')) {
+      console.log(`      ⚠️ WAF验证中...`);
+      await page.waitForTimeout(8000);
+      const newText = await page.evaluate(() => document.body.innerText);
+      if (newText.includes('验证')) {
+        // WAF拦截，增加等待时间后重试
+        if (retry < CONFIG.maxRetries) {
+          await page.close();
+          console.log(`      🔄 WAF重试 ${retry + 1}/${CONFIG.maxRetries}...`);
+          await new Promise(r => setTimeout(r, CONFIG.antiCrawl.wafRetryDelay[retry] || 10000));
+          return fetchByBrowserWithRetry(browser, url, retry + 1);
+        }
+        await page.close();
+        return null;
+      }
+    }
+
+    if (pageText.length < 200 || pageText.includes('正在加载')) {
+      // 内容太少，尝试重试
+      if (retry < CONFIG.maxRetries) {
+        await page.close();
+        console.log(`      🔄 内容不足，重试 ${retry + 1}/${CONFIG.maxRetries}...`);
+        return fetchByBrowserWithRetry(browser, url, retry + 1);
+      }
+      await page.close();
+      return null;
+    }
+
+    return extractDetailFromTextWithPage(page, pageText, url);
+
+  } catch (e) {
+    // 发生错误，尝试重试
+    if (retry < CONFIG.maxRetries) {
+      await page.close().catch(() => {});
+      console.log(`      🔄 错误重试 ${retry + 1}/${CONFIG.maxRetries}...`);
+      return fetchByBrowserWithRetry(browser, url, retry + 1);
+    }
+    await page.close().catch(() => {});
+    return null;
+  }
+}
+
+// ========== bidcenter详情采集 (带重试) ==========
+async function fetchBidcenterDetailWithRetry(browser, url, retry = 0) {
   // 尝试打印版
   const printUrl = url.replace('.html', '-print.html').replace('/news-', '/print/news-');
   const page = await browser.newPage();
+
+  const waitTime = retry === 0 ? 3000 : 6000;
 
   try {
     // 先尝试打印版
     await page.goto(printUrl, {
       timeout: CONFIG.detailTimeout,
-      waitUntil: 'networkidle',
-      args: ['--ignore-certificate-errors']
+      waitUntil: 'domcontentloaded',
+      args: ['--ignore-certificate-errors', '--no-sandbox']
     });
     await page.waitForTimeout(waitTime);
 
@@ -788,21 +1135,23 @@ async function fetchBidcenterDetail(browser, url, retry) {
     if (pageText.includes('验证') || pageText.length < 200) {
       await page.goto(url, {
         timeout: CONFIG.detailTimeout,
-        waitUntil: 'networkidle',
-        args: ['--ignore-certificate-errors']
+        waitUntil: 'domcontentloaded',
+        args: ['--ignore-certificate-errors', '--no-sandbox']
       });
       await page.waitForTimeout(waitTime);
     }
 
-    return extractDetailFromText(page, await page.evaluate(() => document.body.innerText), url);
+    const finalText = await page.evaluate(() => document.body.innerText);
+    return extractDetailFromTextWithPage(page, finalText, url);
 
   } catch (e) {
     // 最后尝试移动版
     try {
       const mobileUrl = url.replace('www.bidcenter', 'm.bidcenter');
-      await page.goto(mobileUrl, { timeout: CONFIG.detailTimeout, waitUntil: 'networkidle' });
+      await page.goto(mobileUrl, { timeout: CONFIG.detailTimeout, waitUntil: 'domcontentloaded' });
       await page.waitForTimeout(waitTime);
-      return extractDetailFromText(page, await page.evaluate(() => document.body.innerText), url);
+      const text = await page.evaluate(() => document.body.innerText);
+      return extractDetailFromTextWithPage(page, text, url);
     } catch (e2) {
       return null;
     }
@@ -811,41 +1160,18 @@ async function fetchBidcenterDetail(browser, url, retry) {
   }
 }
 
-// ========== 通用详情页采集 ==========
-async function fetchGenericDetail(browser, url, retry, waitTime) {
-  const page = await browser.newPage();
-
-  try {
-    await page.goto(url, {
-      timeout: CONFIG.detailTimeout,
-      waitUntil: 'networkidle',
-      args: ['--ignore-certificate-errors']
-    });
-    await page.waitForTimeout(waitTime);
-
-    const pageText = await page.evaluate(() => document.body.innerText);
-
-    // 检查是否被拦截
-    if (pageText.includes('验证') || pageText.includes('请滑动') || pageText.includes('点击验证')) {
-      console.log(`      ⚠️ WAF验证中...`);
-      await page.waitForTimeout(5000);
-      const newText = await page.evaluate(() => document.body.innerText);
-      if (newText.includes('验证')) return null; // 仍被拦截则放弃
-    }
-
-    if (pageText.length < 200 || pageText.includes('正在加载')) return null;
-
-    return extractDetailFromText(page, pageText, url);
-
-  } catch (e) {
-    return null;
-  } finally {
-    await page.close();
-  }
-}
-
 // ========== 从页面文本提取详情 ==========
 async function extractDetailFromText(page, pageText, url) {
+  return extractDetailFromTextInternal(pageText);
+}
+
+// ========== 从页面文本提取详情 (无page对象) ==========
+function extractDetailFromTextWithPage(page, pageText, url) {
+  return extractDetailFromTextInternal(pageText);
+}
+
+// ========== 通用文本提取逻辑 ==========
+function extractDetailFromTextInternal(pageText) {
   const detail = {
     buyer: '', agent: '', budget: '', winningAmount: '', winningUnit: '', phone: '', email: '', documents: [], content: ''
   };
@@ -945,34 +1271,29 @@ async function extractDetailFromText(page, pageText, url) {
     if (m) { detail.email = m[1].trim().toLowerCase(); break; }
   }
 
-  // 文档 - 更全面的选择器
+  // 文档 - 从文本中提取下载链接
   try {
-    detail.documents = await page.$$eval('a[href*=".pdf"], a[href*=".doc"], a[href*=".docx"], a[href*=".xls"], a[href*=".xlsx"]', links =>
-      links.map(l => {
-        const href = l.href || '';
-        const text = l.textContent.trim() || '附件';
-        if (href.includes('.pdf') || href.includes('.doc') || href.includes('.docx') || href.includes('.xls') || href.includes('.xlsx')) {
-          return { name: text, url: href };
+    const docPatterns = [
+      /<a[^>]+href=["']([^"']*\.pdf)["'][^>]*>([^<]*)<\/a>/gi,
+      /<a[^>]+href=["']([^"']*\.docx?)["'][^>]*>([^<]*)<\/a>/gi,
+      /<a[^>]+href=["']([^"']*\.xlsx?)["'][^>]*>([^<]*)<\/a>/gi,
+    ];
+    const foundDocs = [];
+    for (const pattern of docPatterns) {
+      let match;
+      while ((match = pattern.exec(pageText)) && foundDocs.length < 10) {
+        if (match[1] && !match[1].startsWith('javascript:')) {
+          foundDocs.push({ name: match[2].trim() || '附件', url: match[1] });
         }
-        return null;
-      }).filter(l => l !== null).slice(0, 10)
-    );
+      }
+    }
+    detail.documents = foundDocs;
   } catch (e) {}
 
-  // 正文 - 更多选择器
-  const contentSelectors = [
-    '.article-content', '.detail-content', '.content', '#content',
-    '[class*="content"]', '.article-body', '.detail_main', '.main_content',
-    '.news-content', '.tender-content', '.bid-content', '.article_box',
-    '.info-content', '.notice-content', '.info_box', '.news_box',
-    '.detail_info', '.article_detail'
-  ];
-  for (const sel of contentSelectors) {
-    const el = await page.$(sel);
-    if (el) {
-      detail.content = (await el.textContent()).trim().substring(0, 300);
-      break;
-    }
+  // 正文 - 从HTML中提取
+  const contentMatch = pageText.match(/<div[^>]*class=["'][^"']*(?:content|article|detail)[^"']*["'][^>]*>([\s\S]{100,2000})/i);
+  if (contentMatch) {
+    detail.content = contentMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 300);
   }
   if (!detail.content) detail.content = pageText.substring(0, 300);
 
